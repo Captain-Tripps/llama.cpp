@@ -469,6 +469,33 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
     }
 
+    // LoRA adapter weights: split like the base weight along the dimension they share, so
+    // that the LoRA matmul chain stays valid under tensor split (ggml-backend-meta).
+    //   - lora_a is [n_in, rank]: shares ne[0] with the base weight. When the base weight
+    //     splits on axis 0 (its input dimension), lora_a splits the same way; lora_a @ cur
+    //     then produces a PARTIAL result that is all-reduced like the base matmul.
+    //   - lora_b is [rank, n_out]: shares ne[1] with the base weight. When the base weight
+    //     splits on axis 1 (its output dimension), lora_b splits the same way and
+    //     lora_b @ x produces the same axis-0 split as the base matmul.
+    //   - otherwise the adapter tensor stays MIRRORED (the rank dimensions are tiny).
+    if (tensor_name.size() > 7 &&
+            (tensor_name.compare(tensor_name.size() - 7, 7, ".lora_a") == 0 ||
+             tensor_name.compare(tensor_name.size() - 7, 7, ".lora_b") == 0)) {
+        const bool is_a = tensor_name.compare(tensor_name.size() - 7, 7, ".lora_a") == 0;
+        const std::string weight_name = tensor_name.substr(0, tensor_name.size() - 7);
+        const ggml_tensor * w = ud->model->get_tensor(weight_name.c_str());
+        if (w != nullptr) {
+            ggml_backend_meta_split_state ws = llama_meta_device_get_split_state(w, userdata);
+            if (is_a && ws.axis == GGML_BACKEND_SPLIT_AXIS_0 && tensor->ne[0] == w->ne[0]) {
+                return ws;
+            }
+            if (!is_a && ws.axis == GGML_BACKEND_SPLIT_AXIS_1 && tensor->ne[1] == w->ne[1]) {
+                return ws;
+            }
+        }
+        return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
+    }
+
     static const std::regex pattern_q_weight        ("blk\\.\\d*\\.attn_q.weight");
     static const std::regex pattern_kv_weight       ("blk\\.\\d*\\.attn_(k|v).weight");
     static const std::regex pattern_v_exps_weight   ("blk\\.\\d*\\.attn_v_exps.weight"); // K2 Horizon MoVA
